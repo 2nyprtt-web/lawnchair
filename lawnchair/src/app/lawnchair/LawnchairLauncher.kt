@@ -18,6 +18,7 @@ package app.lawnchair
 
 import android.animation.AnimatorSet
 import android.app.ActivityOptions
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.RectF
@@ -32,6 +33,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import app.lawnchair.LawnchairApp.Companion.showQuickstepWarningIfNecessary
+import app.lawnchair.animation.UnlockZoomAnimator
 import app.lawnchair.compat.LawnchairQuickstepCompat
 import app.lawnchair.data.AppDatabase
 import app.lawnchair.data.wallpaper.service.WallpaperService
@@ -76,6 +78,7 @@ import com.android.launcher3.uioverrides.states.OverviewState
 import com.android.launcher3.util.ActivityOptionsWrapper
 import com.android.launcher3.util.Executors
 import com.android.launcher3.util.RunnableList
+import com.android.launcher3.util.ScreenOnTracker
 import com.android.launcher3.util.SystemUiController.UI_STATE_BASE_WINDOW
 import com.android.launcher3.util.Themes
 import com.android.launcher3.util.TouchController
@@ -157,9 +160,25 @@ class LawnchairLauncher : QuickstepLauncher() {
 
     val gestureController by unsafeLazy { GestureController(this) }
 
+    // Animasi unlock per ikon: sembunyikan saat layar mati, putar saat unlock.
+    private val unlockAnimator by unsafeLazy { UnlockZoomAnimator(this) }
+    private val unlockScreenListener = object : ScreenOnTracker.ScreenOnListener {
+        override fun onScreenOnChanged(isOn: Boolean) {
+            if (!isOn) {
+                runOnUiThread { unlockAnimator.hide() }
+            }
+        }
+
+        override fun onUserPresent() {
+            runOnUiThread { unlockAnimator.play() }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         layoutInflater.factory2 = LawnchairLayoutFactory(this)
         super.onCreate(savedInstanceState)
+
+        ScreenOnTracker.INSTANCE.get(this).addListener(unlockScreenListener)
 
         prefs.launcherTheme.subscribeChanges(this, ::updateTheme)
         prefs.feedProvider.subscribeChanges(this, defaultOverlay::reconnect)
@@ -474,6 +493,14 @@ class LawnchairLauncher : QuickstepLauncher() {
         restartIfPending()
         refreshPredictionContainersFromModel()
 
+        // Pengaman: kalau isi layar masih tersembunyi tapi perangkat sudah terbuka, putar animasinya.
+        if (unlockAnimator.hidden) {
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (keyguard?.isKeyguardLocked != true) {
+                unlockAnimator.play()
+            }
+        }
+
         dragLayer.viewTreeObserver.addOnDrawListener(
             object : ViewTreeObserver.OnDrawListener {
                 private var handled = false
@@ -500,6 +527,7 @@ class LawnchairLauncher : QuickstepLauncher() {
     }
 
     override fun onDestroy() {
+        ScreenOnTracker.INSTANCE.get(this).removeListener(unlockScreenListener)
         super.onDestroy()
         // Only actually closes if required, safe to call if not enabled
         SmartspacerClient.close()

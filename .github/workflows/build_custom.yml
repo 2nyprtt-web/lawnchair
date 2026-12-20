@@ -1,0 +1,39 @@
+name: Build custom APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/setup-java@v6
+        with:
+          distribution: 'zulu'
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build debug APK
+        run: ./gradlew assembleLawnWithQuickstepGithubDebug
+      - name: Simpan APK ke cabang apk
+        run: |
+          mkdir /tmp/out
+          APK=$(find build/outputs/apk -name '*.apk' | head -n 1)
+          echo "APK: $APK"
+          cp "$APK" /tmp/out/lawnchair-custom-debug.apk
+          cd /tmp/out
+          git init -q -b apk
+          git config user.name github-actions
+          git config user.email actions@github.com
+          git add lawnchair-custom-debug.apk
+          git commit -q -m "Build APK"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lawnchair-custom-debug
+          path: build/outputs/apk/**/*.apk
