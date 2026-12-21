@@ -24,6 +24,7 @@ import android.content.Intent
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Pair
 import android.view.Display
 import android.view.View
@@ -170,8 +171,44 @@ class LawnchairLauncher : QuickstepLauncher() {
         }
 
         override fun onUserPresent() {
-            runOnUiThread { unlockAnimator.play() }
+            runOnUiThread { scheduleUnlockPlay() }
         }
+    }
+
+    private var unlockPollDeadline = 0L
+    private var unlockPolling = false
+    private val unlockPoll = object : Runnable {
+        override fun run() {
+            unlockPolling = false
+            if (!unlockAnimator.hidden) return
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val unlocked = keyguard?.isKeyguardLocked != true
+            if (unlocked && hasBeenResumed() && hasWindowFocus()) {
+                unlockAnimator.play()
+                return
+            }
+            if (SystemClock.uptimeMillis() < unlockPollDeadline) {
+                unlockPolling = true
+                dragLayer.postDelayed(this, 50)
+            } else {
+                // Menyerah: jangan biarkan layar kosong selamanya.
+                unlockAnimator.play()
+            }
+        }
+    }
+
+    private fun scheduleUnlockPlay() {
+        if (!unlockAnimator.hidden) return
+        unlockPollDeadline = SystemClock.uptimeMillis() + 6000L
+        if (!unlockPolling) {
+            unlockPolling = true
+            dragLayer.post(unlockPoll)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) scheduleUnlockPlay()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -493,13 +530,8 @@ class LawnchairLauncher : QuickstepLauncher() {
         restartIfPending()
         refreshPredictionContainersFromModel()
 
-        // Pengaman: kalau isi layar masih tersembunyi tapi perangkat sudah terbuka, putar animasinya.
-        if (unlockAnimator.hidden) {
-            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            if (keyguard?.isKeyguardLocked != true) {
-                unlockAnimator.play()
-            }
-        }
+        // Pengaman: kalau isi layar masih tersembunyi, tunggu sampai terbuka lalu putar.
+        scheduleUnlockPlay()
 
         dragLayer.viewTreeObserver.addOnDrawListener(
             object : ViewTreeObserver.OnDrawListener {
