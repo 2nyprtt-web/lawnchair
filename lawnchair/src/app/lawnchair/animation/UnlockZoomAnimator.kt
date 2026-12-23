@@ -1,18 +1,16 @@
 package app.lawnchair.animation
 
 import android.graphics.Rect
+import android.view.Choreographer
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
-import androidx.dynamicanimation.animation.FloatValueHolder
-import androidx.dynamicanimation.animation.SpringAnimation
-import androidx.dynamicanimation.animation.SpringForce
 import com.android.launcher3.BubbleTextView
 import com.android.launcher3.CellLayout
 import com.android.launcher3.Launcher
 import com.android.launcher3.folder.FolderIcon
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.hypot
@@ -23,23 +21,41 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Angka animasi unlock. Sama dengan `cfg` di prototipe JS.
+ * Angka animasi unlock. Sama dengan `finalCfg` di prototipe JS (versi baru).
  */
 object UnlockAnimConfig {
     /** Matikan seluruh animasi dengan false. */
     @JvmField var enabled = true
 
     /** Detik. Makin besar makin lambat dan kalem. */
-    @JvmField var response = 0.70f
+    @JvmField var response = 0.75f
 
     /** Zoom awal (kali ukuran normal). */
-    @JvmField var zoomDepth = 8.0f
+    @JvmField var zoomDepth = 14.0f
 
-    /** Pengali kedalaman pantulan ke dalam (khusus ikon corner). */
-    @JvmField var bounceDepth = 1.05f
+    /** Pengali kedalaman pantulan ke dalam. */
+    @JvmField var bounceDepth = 1.0f
+
+    /** Pengali redaman minimum. Makin kecil makin bouncy. */
+    @JvmField var bouncyBoost = 0.30f
+
+    /** Jeda antar baris (detik): baris bawah duluan, atas belakangan. */
+    @JvmField var rowDelay = 0.26f
+
+    /** Jeda antar kolom (detik). */
+    @JvmField var colDelay = 0.0f
 
     /** Variasi acak kecil per ikon. */
-    @JvmField var variance = 0.35f
+    @JvmField var variance = 1.0f
+
+    /** Pelunak zoom (0..1). */
+    @JvmField var zoomSoftness = 0.60f
+
+    /** Lama fade in singkat (detik). */
+    @JvmField var fadeIn = 0.12f
+
+    /** Kecepatan unlock 0..1.25. 1.0 = preset FINAL, kecil = kalem, besar = super. */
+    @JvmField var velocity = 1.0f
 }
 
 private enum class Role { MID, SIDE, CTL, CTR, CBL, CBR, W }
@@ -56,26 +72,22 @@ private class Slot(val view: View, val isWidget: Boolean) {
     var isTop = false
     var isBottom = false
     var tH = 0.5f
-    var txT = 0f
-    var txB = 0f
-    var kx = 0f
+    var tX = 0.5f
 
     var logScale = 1f
-    var stiffness = 100f
-    var damping = 0.5f
-    var delayMs = 0L
-
-    val holder = FloatValueHolder(0f)
-    var anim: SpringAnimation? = null
-    var starter: Runnable? = null
+    var omega = 1f
+    var zeta = 0.5f
+    var delay = 0f
+    var endTime = 0f
 }
 
 /**
  * Animasi unlock per ikon untuk layar utama Lawnchair.
  *
- * - Satu SpringAnimation per ikon/widget di halaman aktif.
+ * - Satu loop Choreographer untuk semua ikon (bukan satu animator per ikon), jadi mulus.
+ * - Pegas dihitung dengan rumus tertutup dari waktu frame, jadi tidak tergantung jumlah frame.
  * - Peran ikon (widget, tengah, sisi, 4 corner) dihitung dari posisinya di layar.
- * - Zoom logaritmik dari tengah layar, tanpa fade in.
+ * - Zoom logaritmik dari tengah layar dengan fade in singkat.
  * - Dock (hotseat dan kolom pencarian) naik dari bawah tanpa pantulan.
  *
  * Cara pakai: panggil [hide] saat layar mati dan [play] saat unlock.
@@ -85,11 +97,29 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
     private val slots = ArrayList<Slot>()
     private val dockViews = ArrayList<View>()
     private val clipState = LinkedHashMap<ViewGroup, Pair<Boolean, Boolean>>()
+    private val choreographer = Choreographer.getInstance()
 
     private var px = 0f
     private var py = 0f
+    private var dockFrom = 0f
+    private var totalTime = 0f
+    private var startNanos = 0L
+    private var running = false
     private var generation = 0
-    private var pending = 0
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running) return
+            if (startNanos == 0L) startNanos = frameTimeNanos
+            val t = (frameTimeNanos - startNanos) / 1_000_000_000f
+            render(t)
+            if (t >= totalTime) {
+                finishInternal()
+            } else {
+                choreographer.postFrameCallback(this)
+            }
+        }
+    }
 
     /** True kalau isi layar utama sedang disembunyikan menunggu animasi unlock. */
     var hidden = false
@@ -108,6 +138,11 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
         val offset = dockOffset()
         dockViews.forEach { it.translationY = offset }
         hidden = true
+    }
+
+    /** Kembalikan semuanya ke tampilan normal tanpa animasi. */
+    fun restore() {
+        finishInternal()
     }
 
     /** Putar animasi unlock. */
@@ -133,48 +168,19 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
         configure(dragLayer.width.toFloat(), dragLayer.height.toFloat())
         unclip()
 
+        dockFrom = dockOffset()
+        totalTime = max(
+            slots.maxOfOrNull { it.endTime } ?: 0f,
+            if (dockViews.isEmpty()) 0f else (DOCK_DELAY_S + DOCK_DURATION_S),
+        ) + 0.05f
+
+        // Keadaan awal dipasang sebelum frame pertama supaya tidak ada kedipan.
+        render(0f)
+
         val g = generation
-        pending = slots.size + dockViews.size
-
-        slots.forEach { m ->
-            m.holder.value = 0f
-            applyScale(m, 0f)
-            // Tetap tak terlihat selama jeda, lalu langsung penuh (tanpa fade).
-            m.view.alpha = 0f
-
-            val a = SpringAnimation(m.holder)
-            a.setSpring(
-                SpringForce(1f)
-                    .setStiffness(m.stiffness)
-                    .setDampingRatio(m.damping),
-            )
-            a.setStartValue(0f)
-            // Rentang nilai cuma 0..1, jadi ambang berhenti default (1) harus diperkecil.
-            a.setMinimumVisibleChange(0.0005f)
-            a.addUpdateListener { _, value, _ -> applyScale(m, value) }
-            a.addEndListener { _, _, _, _ -> pieceDone(g) }
-            m.anim = a
-
-            val r = Runnable {
-                m.view.alpha = 1f
-                a.start()
-            }
-            m.starter = r
-            m.view.postDelayed(r, m.delayMs)
-        }
-
-        val offset = dockOffset()
-        dockViews.forEach { v ->
-            v.animate().cancel()
-            v.translationY = offset
-            v.animate()
-                .translationY(0f)
-                .setStartDelay(DOCK_DELAY_MS)
-                .setDuration(DOCK_DURATION_MS)
-                .setInterpolator(DecelerateInterpolator(2f))
-                .withEndAction { pieceDone(g) }
-                .start()
-        }
+        running = true
+        startNanos = 0L
+        choreographer.postFrameCallback(frameCallback)
 
         // Pengaman: apa pun yang terjadi, kembalikan semuanya ke keadaan normal.
         dragLayer.postDelayed({
@@ -184,30 +190,51 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
 
     // ------------------------------------------------------------ internal
 
-    private fun pieceDone(g: Int) {
-        if (g != generation) return
-        pending--
-        if (pending <= 0) finishInternal()
+    private fun render(t: Float) {
+        val fade = max(UnlockAnimConfig.fadeIn, 0.001f)
+        for (m in slots) {
+            val tt = t - m.delay
+            if (tt <= 0f) {
+                // Belum mulai: tetap tak terlihat.
+                m.view.alpha = 0f
+                applyScale(m, 0f)
+                continue
+            }
+            val x = if (t >= m.endTime) 1f else springValue(m, tt)
+            applyScale(m, x)
+            m.view.alpha = (tt / fade).coerceIn(0f, 1f)
+        }
+        if (dockViews.isNotEmpty()) {
+            val p = ((t - DOCK_DELAY_S) / DOCK_DURATION_S).coerceIn(0f, 1f)
+            val q = 1f - p
+            val eased = 1f - q * q * q * q
+            val ty = dockFrom * (1f - eased)
+            dockViews.forEach { it.translationY = ty }
+        }
+    }
+
+    /** Pegas teredam kurang (zeta < 1) dari x(0)=0, v(0)=0 menuju 1. Rumus tertutup. */
+    private fun springValue(m: Slot, t: Float): Float {
+        val z = m.zeta
+        val w = m.omega
+        val wd = w * sqrt(1f - z * z)
+        val e = exp(-z * w * t)
+        return 1f - e * (cos(wd * t) + (z * w / wd) * sin(wd * t))
     }
 
     /** Hentikan semua animasi dan kembalikan semua view ke keadaan normal. */
     private fun finishInternal() {
         generation++
+        running = false
+        choreographer.removeFrameCallback(frameCallback)
         slots.forEach { m ->
-            m.starter?.let { m.view.removeCallbacks(it) }
-            m.starter = null
-            m.anim?.cancel()
-            m.anim = null
             m.view.scaleX = 1f
             m.view.scaleY = 1f
             m.view.translationX = 0f
             m.view.translationY = 0f
             m.view.alpha = 1f
         }
-        dockViews.forEach {
-            it.animate().cancel()
-            it.translationY = 0f
-        }
+        dockViews.forEach { it.translationY = 0f }
         clipState.forEach { (group, state) ->
             group.clipChildren = state.first
             group.clipToPadding = state.second
@@ -215,7 +242,6 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
         clipState.clear()
         slots.clear()
         dockViews.clear()
-        pending = 0
         hidden = false
     }
 
@@ -296,53 +322,48 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
         m.view.translationY = (m.cy - py) * (sc - 1f)
     }
 
-    private fun normalize(list: List<Slot>, set: (Slot, Float) -> Unit) {
-        if (list.isEmpty()) return
-        val a = list.minOf { it.cx }
-        val b = list.maxOf { it.cx }
-        list.forEach { set(it, if (b > a) (it.cx - a) / (b - a) else 0f) }
-    }
-
     /** Peran tiap ikon dihitung dari posisinya, bukan dari nomor baris/kolom. */
     private fun computeRoles() {
+        if (slots.isEmpty()) return
         val widgets = slots.filter { it.isWidget }
         val apps = slots.filter { !it.isWidget }
 
-        if (widgets.isNotEmpty()) {
-            val dp = launcher.deviceProfile
-            val step = (dp.cellWidthPx + dp.cellLayoutBorderSpacePx.x).toFloat().coerceAtLeast(1f)
-            val minX = widgets.minOf { it.x0 }
-            widgets.forEach {
-                it.role = Role.W
-                it.kx = (it.x0 - minX) / step
-            }
+        // Tinggi relatif (0 = paling bawah, 1 = paling atas) terhadap seluruh isi grid.
+        val gy0 = slots.minOf { it.y0 }
+        val gy1 = slots.maxOf { it.y1 }
+        val gh = gy1 - gy0
+        slots.forEach {
+            it.tH = if (gh > 1f) ((gy1 - it.cy) / gh).coerceIn(0f, 1f) else 0.5f
         }
-        if (apps.isEmpty()) return
+        widgets.forEach { it.role = Role.W }
 
-        val ax0 = apps.minOf { it.x0 }
-        val ax1 = apps.maxOf { it.x1 }
-        val ay0 = apps.minOf { it.y0 }
-        val ay1 = apps.maxOf { it.y1 }
-        val ex = ax1 - ax0 > 1f
-        val ey = ay1 - ay0 > 1f
+        if (apps.isNotEmpty()) {
+            val ax0 = apps.minOf { it.x0 }
+            val ax1 = apps.maxOf { it.x1 }
+            val ay0 = apps.minOf { it.y0 }
+            val ay1 = apps.maxOf { it.y1 }
+            val ex = ax1 - ax0 > 1f
+            val ey = ay1 - ay0 > 1f
 
-        apps.forEach {
-            val l = ex && it.x0 <= ax0 + 1f
-            val r = ex && it.x1 >= ax1 - 1f
-            it.isTop = ey && it.y0 <= ay0 + 1f
-            it.isBottom = ey && it.y1 >= ay1 - 1f
-            it.tH = if (ey) ((ay1 - it.cy) / (ay1 - ay0)).coerceIn(0f, 1f) else 0.5f
-            val edge = l || r
-            val corner = edge && (it.isTop || it.isBottom)
-            it.role = when {
-                corner && it.isTop -> if (l) Role.CTL else Role.CTR
-                corner -> if (l) Role.CBL else Role.CBR
-                edge -> Role.SIDE
-                else -> Role.MID
+            apps.forEach {
+                val l = ex && it.x0 <= ax0 + 1f
+                val r = ex && it.x1 >= ax1 - 1f
+                it.isTop = ey && it.y0 <= ay0 + 1f
+                it.isBottom = ey && it.y1 >= ay1 - 1f
+                it.tH = if (ey) ((ay1 - it.cy) / (ay1 - ay0)).coerceIn(0f, 1f) else 0.5f
+                val edge = l || r
+                val corner = edge && (it.isTop || it.isBottom)
+                it.role = when {
+                    corner && it.isTop -> if (l) Role.CTL else Role.CTR
+                    corner -> if (l) Role.CBL else Role.CBR
+                    edge -> Role.SIDE
+                    else -> Role.MID
+                }
             }
+            val minC = apps.minOf { it.cx }
+            val maxC = apps.maxOf { it.cx }
+            apps.forEach { it.tX = if (maxC > minC) (it.cx - minC) / (maxC - minC) else 0f }
         }
-        normalize(apps.filter { it.isTop }) { s, v -> s.txT = v }
-        normalize(apps.filter { it.isBottom }) { s, v -> s.txB = v }
     }
 
     private fun hash(i: Int, s: Int): Float {
@@ -350,12 +371,35 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
         return ((q - floor(q)) * 2.0 - 1.0).toFloat()
     }
 
+    private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
+
     /** Hitung pegas, jeda, dan zoom awal tiap ikon (sama dengan prepare() di prototipe JS). */
     private fun configure(w: Float, h: Float) {
-        val resp = UnlockAnimConfig.response
-        val zdv = UnlockAnimConfig.zoomDepth
-        val dmBase = UnlockAnimConfig.bounceDepth
-        val vv = UnlockAnimConfig.variance
+        val c = UnlockAnimConfig
+        val vel = c.velocity.coerceIn(0f, 1.25f)
+
+        // Preset calm / final / super, diinterpolasi menurut kecepatan unlock.
+        var resp = c.response
+        var zdv = c.zoomDepth
+        var dmBase = c.bounceDepth
+        var boost = c.bouncyBoost
+        if (vel <= 1f) {
+            resp = lerp(0.82f, resp, vel)
+            zdv = lerp(6f, zdv, vel)
+            dmBase = lerp(0.85f, dmBase, vel)
+            boost = lerp(1.05f, boost, vel)
+        } else {
+            val t = (vel - 1f) / 0.25f
+            resp = lerp(resp, 0.68f, t)
+            zdv = lerp(zdv, 18f, t)
+            dmBase = lerp(dmBase, 1.18f, t)
+            boost = lerp(boost, 0.16f, t)
+        }
+        val zScale = 1f - 0.35f * vel
+        val dipScale = 1f + 0.35f * vel
+        val vv = c.variance
+        val rowD = c.rowDelay
+        val colD = c.colDelay
         val pi = PI.toFloat()
 
         slots.forEachIndexed { n, m ->
@@ -365,67 +409,79 @@ class UnlockZoomAnimator(private val launcher: Launcher) {
             )
             val rnd = hash(n, 7)
             val sj = hash(n, 3)
+            val tV = if (m.isTop) 1f else if (m.isBottom) 0f else m.tH
+            val tX = m.tX
 
-            var dip = 0.10f
-            var s0 = zdv * (1f + 0.10f * d)
-            var rr = resp * 1.10f
-            var dl = 0.05f
-            var zmin = 0.62f
+            var dip: Float
+            var s0: Float
+            var rr: Float
+            var dl: Float
+            var zmin: Float
 
             when (m.role) {
                 Role.W -> {
                     dip = 0.035f
                     s0 = zdv * 0.66f
-                    rr = resp * 1.22f
-                    dl = 0.06f * m.kx
+                    rr = resp * 1.18f
+                    dl = 0.04f + rowD * tV
                     zmin = 0.70f
                 }
-                Role.CTL, Role.CTR, Role.CBL, Role.CBR -> {
-                    val top = m.role == Role.CTL || m.role == Role.CTR
-                    val left = m.role == Role.CTL || m.role == Role.CBL
-                    dip = (if (top) 0.17f else 0.14f) * dmBase
+                Role.CTL, Role.CTR -> {
+                    dip = (0.16f + 0.04f * tV) * dmBase
                     s0 = zdv * (1f + 0.22f * d + 0.04f * sj)
-                    rr = resp * (if (top) 1.30f else 1.26f)
-                    zmin = if (top) 0.50f else 0.54f
-                    dl = if (top) 0.02f + 0.08f * m.txT else 0.04f + 0.08f * (1f - m.txB)
-                    if (!left) dl += 0.02f
+                    rr = resp * 1.34f
+                    dl = 0.04f + rowD * tV + colD * tX + (if (m.role == Role.CTR) 0.02f else 0f)
+                    zmin = 0.50f
+                }
+                Role.CBL, Role.CBR -> {
+                    dip = 0.11f * dmBase
+                    s0 = zdv * (1f + 0.18f * d + 0.03f * sj)
+                    rr = resp * 1.16f
+                    dl = 0.015f + rowD * tV + colD * tX + (if (m.role == Role.CBR) 0.02f else 0f)
+                    zmin = 0.60f
                 }
                 Role.SIDE -> {
-                    dip = 0.12f + 0.05f * m.tH
+                    dip = (0.09f + 0.07f * tV) * dmBase
                     s0 = zdv * (1f + 0.16f * d + 0.03f * sj)
-                    rr = resp * 1.16f
-                    dl = 0.02f + abs(rnd) * 0.05f + (1f - m.tH) * 0.04f
-                    zmin = 0.58f
+                    rr = resp * (1.10f + 0.12f * tV)
+                    dl = 0.015f + rowD * tV + colD * tX + abs(rnd) * 0.03f
+                    zmin = 0.62f - 0.06f * tV
                 }
                 Role.MID -> {
-                    dip = 0.085f
+                    dip = (0.075f + 0.05f * tV) * dmBase
                     s0 = zdv * (1f + 0.08f * d)
-                    rr = resp * 1.08f
-                    dl = 0.05f + abs(rnd) * 0.03f
-                    zmin = 0.68f
+                    rr = resp * (1.06f + 0.08f * tV)
+                    dl = 0.02f + rowD * tV + colD * tX + abs(rnd) * 0.025f
+                    zmin = 0.70f - 0.05f * tV
                 }
             }
+
+            zmin *= boost
+            zmin = (zmin * zScale).coerceIn(0.10f, 0.95f)
+            dip = (dip * dipScale).coerceIn(0.015f, 0.65f)
 
             rr *= (1f + rnd * vv * 0.06f)
             dl += abs(hash(n, 11)) * vv * 0.02f
 
-            dip = dip.coerceIn(0.015f, 0.5f)
-            val ls = ln(max(s0, 1.05f))
+            val ls = ln(max(s0, 1.05f)) * c.zoomSoftness
             val overshoot = (-ln(1f - dip) / ls).coerceIn(0.004f, 0.5f)
             val decay = -ln(overshoot)
             val zeta = (decay / sqrt(pi * pi + decay * decay)).coerceIn(zmin, 0.92f)
             val omega = 2f * pi / rr
 
             m.logScale = ls
-            m.stiffness = omega * omega
-            m.damping = zeta
-            m.delayMs = (max(dl, 0f) * 1000f).toLong()
+            m.omega = omega
+            m.zeta = zeta
+            m.delay = max(dl, 0f)
+            // Waktu sampai amplitudo sisa < 0.1% (lalu dikunci ke 1 supaya tak ada sisa getar).
+            val settle = ln(1000f / sqrt(1f - zeta * zeta)) / (zeta * omega)
+            m.endTime = m.delay + settle
         }
     }
 
     private companion object {
-        const val DOCK_DELAY_MS = 50L
-        const val DOCK_DURATION_MS = 450L
-        const val FAILSAFE_MS = 4000L
+        const val DOCK_DELAY_S = 0.05f
+        const val DOCK_DURATION_S = 0.45f
+        const val FAILSAFE_MS = 6000L
     }
 }

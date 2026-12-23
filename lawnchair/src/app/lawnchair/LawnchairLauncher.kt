@@ -26,6 +26,7 @@ import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Pair
+import android.view.Choreographer
 import android.view.Display
 import android.view.View
 import android.view.ViewTreeObserver
@@ -171,39 +172,45 @@ class LawnchairLauncher : QuickstepLauncher() {
         }
 
         override fun onUserPresent() {
-            runOnUiThread { scheduleUnlockPlay() }
+            runOnUiThread {
+                // Kalau belum sempat disembunyikan saat layar mati, sembunyikan sekarang.
+                if (!unlockAnimator.hidden) unlockAnimator.hide()
+                scheduleUnlockPlay()
+            }
         }
     }
 
     private var unlockPollDeadline = 0L
     private var unlockPolling = false
-    private val unlockPoll = object : Runnable {
-        override fun run() {
+    private val unlockPoll = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
             unlockPolling = false
-            if (!unlockAnimator.hidden) return
-            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            val unlocked = keyguard?.isKeyguardLocked != true
-            if (unlocked && hasBeenResumed() && hasWindowFocus()) {
-                unlockAnimator.play()
-                return
-            }
-            if (SystemClock.uptimeMillis() < unlockPollDeadline) {
-                unlockPolling = true
-                dragLayer.postDelayed(this, 50)
-            } else {
-                // Menyerah: jangan biarkan layar kosong selamanya.
-                unlockAnimator.play()
-            }
+            checkUnlockPlay()
+        }
+    }
+
+    /** Putar animasi secepat syaratnya terpenuhi: launcher aktif dan layar kunci sudah terbuka. */
+    private fun checkUnlockPlay() {
+        if (!unlockAnimator.hidden) return
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val unlocked = keyguard?.isKeyguardLocked != true
+        if (unlocked && hasBeenResumed()) {
+            unlockAnimator.play()
+            return
+        }
+        if (SystemClock.uptimeMillis() < unlockPollDeadline) {
+            unlockPolling = true
+            Choreographer.getInstance().postFrameCallback(unlockPoll)
+        } else {
+            // Menyerah (misalnya pengguna sedang di aplikasi lain): jangan biarkan layar kosong.
+            unlockAnimator.restore()
         }
     }
 
     private fun scheduleUnlockPlay() {
         if (!unlockAnimator.hidden) return
-        unlockPollDeadline = SystemClock.uptimeMillis() + 6000L
-        if (!unlockPolling) {
-            unlockPolling = true
-            dragLayer.post(unlockPoll)
-        }
+        unlockPollDeadline = SystemClock.uptimeMillis() + 15000L
+        if (!unlockPolling) checkUnlockPlay()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -560,6 +567,8 @@ class LawnchairLauncher : QuickstepLauncher() {
 
     override fun onDestroy() {
         ScreenOnTracker.INSTANCE.get(this).removeListener(unlockScreenListener)
+        Choreographer.getInstance().removeFrameCallback(unlockPoll)
+        unlockAnimator.restore()
         super.onDestroy()
         // Only actually closes if required, safe to call if not enabled
         SmartspacerClient.close()
